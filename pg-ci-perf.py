@@ -20,6 +20,12 @@ Two modes:
       and target on the *same* VMs.  Uses a hand-written profile, so it cannot
       see changes to pg-ci.yml.
 
+  local     (no GitHub at all)
+      Compares two existing build directories on this machine with the same
+      randomized interleaved trials and the same statistics, running rounds
+      until the confidence interval is narrow enough.  Handy for early
+      experiments on an OS you have at hand.
+
 State lives in a directory (default ./pg-ci-perf-state/<name>), so the run can be
 interrupted with Ctrl-C and resumed with the same command.
 
@@ -29,6 +35,8 @@ Requires: git, gh (authenticated: `gh auth login`; for pushing over https,
 import argparse
 import json
 import os
+import platform
+import random
 import re
 import secrets
 import subprocess
@@ -197,7 +205,7 @@ class State:
 def analysis(state_dir_or_paths, cfg, quiet=True):
     paths = state_dir_or_paths if isinstance(state_dir_or_paths, list) else [str(state_dir_or_paths)]
     a = analyze.build_parser().parse_args(
-        paths + ["--precision", str(cfg["precision"]), "--rope", str(cfg["precision"]),
+        paths + ["--precision", str(cfg["precision"]),
                  "--boot", "2000", "--test-boot", "500"])
     res, md = analyze.analyze(a)
     return res, md
@@ -413,6 +421,107 @@ class VMMode:
                 time.sleep(c["poll"])
 
 
+# ------------------------------------------------------------------ local mode
+
+DEFAULT_LOCAL_CMD = "meson test --no-rebuild -q --print-errorlogs --no-suite setup"
+DEFAULT_LOCAL_SETUP = "meson test -q --suite setup --logbase setup"   # builds as needed + tmp_install
+
+
+class LocalMode:
+    """RMIT on this machine: each round runs both build dirs, in random order."""
+
+    def __init__(self, cfg, st, gh=None, git=None):
+        self.cfg, self.st = cfg, st
+        import run_trials
+        self.rt = run_trials
+        self.prof = {"test": cfg["cmd"], "clean": cfg["clean"], "testlog": cfg["testlog"],
+                     "env": {}, "_env": dict(os.environ)}
+        self.dirs = {"base": cfg["base_dir"], "target": cfg["target_dir"]}
+
+    def keep_awake(self):
+        # Overnight runs on a laptop: stop macOS idle-sleeping while we live.
+        if sys.platform == "darwin" and Path("/usr/bin/caffeinate").exists():
+            subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())])
+
+    def wait_for_quiet(self):
+        lim = self.cfg.get("max_load")
+        if not lim or not hasattr(os, "getloadavg"):
+            return
+        warned = False
+        while os.getloadavg()[0] > lim:
+            if not warned:
+                log(f"load average {os.getloadavg()[0]:.1f} > {lim}; waiting for the machine to calm down")
+                warned = True
+            time.sleep(30)
+
+    def trial(self, variant):
+        self.wait_for_quiet()
+        rec = self.rt.run_once(self.prof, self.dirs[variant])
+        if hasattr(os, "getloadavg"):
+            rec["load1"] = os.getloadavg()[0]
+        return rec
+
+    def loop(self):
+        c, st, data = self.cfg, self.st, self.st.data
+        self.keep_awake()
+        if not data.get("setup_done"):
+            if c["setup_cmd"]:
+                for v, d in self.dirs.items():
+                    if v == "target" and c["aa"]:
+                        break
+                    log(f"setup in {d}")
+                    self.rt.sh(c["setup_cmd"], d, self.prof["_env"])
+            st.append([{"type": "meta", "unit": c["unit"], "host": os.uname().nodename,
+                        "machine": f"{platform.system()} {platform.machine()}",
+                        "ncpu": os.cpu_count()}])
+            data["setup_done"] = True
+            st.save()
+
+        rng = random.Random()
+        # Warm-up on every (re)start: caches are cold after a pause.
+        for _ in range(c["warmup"]):
+            for v in rng.sample(["base", "target"], 2):
+                log(f"warm-up {v}")
+                self.trial(v)
+
+        failures = data.setdefault("failures", 0)
+        while True:
+            r = data.setdefault("rounds_done", 0)
+            recs = []
+            for pos, v in enumerate(rng.sample(["base", "target"], 2)):
+                rec = self.trial(v)
+                rec.update({"type": "trial", "unit": c["unit"], "round": r, "warmup": False,
+                            "variant": v, "position": pos, "ts": time.time()})
+                recs.append(rec)
+            st.append(recs)
+            data["rounds_done"] = r + 1
+            w = {x["variant"]: x for x in recs}
+            if any(x["rc"] != 0 for x in recs):
+                failures = data["failures"] = failures + 1
+                log(f"round {r}: test failure (rc base={w['base']['rc']} target={w['target']['rc']}); "
+                    f"round dropped")
+                if failures > c["max_failures"]:
+                    log("too many failures; stopping")
+                    st.save()
+                    return
+            else:
+                log(f"round {r}: base {w['base']['wall']:.1f}s  target {w['target']['wall']:.1f}s  "
+                    f"({(w['target']['wall'] / w['base']['wall'] - 1) * 100:+.1f}%)")
+            st.save()
+            if r + 1 >= c["min_pairs"]:
+                res, _ = analysis(st.dir, c)
+                m = res.get("metrics", {}).get("wall")
+                if m:
+                    log(f"  after {res['pairs']} rounds: {m['pct']:+.2f}% "
+                        f"[{m['pct_lo']:+.2f}, {m['pct_hi']:+.2f}]  ({m['verdict']})")
+                    if res["converged"]:
+                        log("converged")
+                        return
+            if r + 1 >= c["max_pairs"]:
+                log("reached --max-pairs without converging")
+                return
+
+
 # ------------------------------------------------------------------ CLI
 
 def split_spec(s):
@@ -436,19 +545,45 @@ def resolve(cfg, git):
     log(f"target {cfg['target_repo']}@{cfg['target_sha'][:12]}" + ("  (A/A)" if cfg["aa"] else ""))
 
 
+def setup_local(args):
+    if not args.base_dir:
+        raise SystemExit("--base-dir is required in local mode")
+    if not args.aa and not args.target_dir:
+        raise SystemExit("--target-dir is required unless --aa")
+    base = Path(args.base_dir).resolve()
+    target = base if args.aa else Path(args.target_dir).resolve()
+    for d in {base, target}:
+        if not d.is_dir():
+            raise SystemExit(f"no such directory: {d}")
+    if base == target and not args.aa:
+        raise SystemExit("--base-dir and --target-dir are the same; use --aa for a calibration run")
+    cmd = args.test_cmd + "".join(f" --suite {x}" for x in args.suite)
+    cfg = {"mode": "local", "aa": args.aa, "base_dir": str(base), "target_dir": str(target),
+           "cmd": cmd, "setup_cmd": args.setup_cmd, "clean": args.clean, "testlog": args.testlog,
+           "warmup": args.warmup, "max_load": args.max_load, "precision": args.precision,
+           "min_pairs": args.min_pairs, "max_pairs": args.max_pairs,
+           "max_failures": args.max_failures, "unit": f"local-{os.uname().nodename}"}
+    log(f"base   {base}")
+    log(f"target {target}" + ("  (A/A)" if args.aa else ""))
+    log(f"command: {cmd}")
+    return cfg
+
+
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("run", help="start or resume a comparison")
     r.add_argument("name", help="name of this experiment (state dir, branch prefix)")
-    r.add_argument("--mode", choices=["workflow", "vm"], default="workflow")
+    r.add_argument("--mode", choices=["workflow", "vm", "local"], default=None,
+                   help="default: local if --base-dir is given, else workflow")
     r.add_argument("--base", default="postgres/postgres@master", help="owner/repo@ref")
     r.add_argument("--target", help="owner/repo@ref (omit with --aa)")
     r.add_argument("--aa", action="store_true", help="A/A calibration: base vs itself")
     r.add_argument("--no-merge-base", dest="merge_base", action="store_false")
-    r.add_argument("--precision", type=float, default=0.03,
-                   help="stop when 95%% CI half-width (log ratio) <= this")
+    r.add_argument("--precision", type=float, default=None,
+                   help="stop when 95%% CI half-width (log ratio) <= this "
+                        "(default 0.03; 0.01 in local mode)")
     r.add_argument("--state-dir", default="pg-ci-perf-state")
     r.add_argument("--poll", type=int, default=60, help="seconds between polls")
     w = r.add_argument_group("workflow mode")
@@ -459,8 +594,9 @@ def build_parser():
     w.add_argument("--parallel", type=int, default=1,
                    help="pairs in flight; slot 1 uses branches pg-ci-perf-base/-target, "
                         "slot k uses pg-ci-perf-base-k/-target-k")
-    w.add_argument("--min-pairs", type=int, default=10)
-    w.add_argument("--max-pairs", type=int, default=40)
+    w.add_argument("--min-pairs", type=int, default=10, help="(also local mode: min rounds)")
+    w.add_argument("--max-pairs", type=int, default=None,
+                   help="(also local mode: max rounds) default 40; 100 in local mode")
     w.add_argument("--max-failures", type=int, default=5)
     v = r.add_argument_group("vm mode")
     v.add_argument("--harness-repo", help="owner/repo containing compare.yml")
@@ -469,6 +605,22 @@ def build_parser():
     v.add_argument("--vms", type=int, default=4)
     v.add_argument("--rounds", type=int, default=6)
     v.add_argument("--max-waves", type=int, default=5)
+
+    lo = r.add_argument_group("local mode")
+    lo.add_argument("--base-dir", help="existing build directory for the base (e.g. meson build dir)")
+    lo.add_argument("--target-dir", help="existing build directory for the target (omit with --aa)")
+    lo.add_argument("--cmd", dest="test_cmd", default=DEFAULT_LOCAL_CMD,
+                    help="command run in each build dir for every trial (default: %(default)s)")
+    lo.add_argument("--suite", action="append", default=[],
+                    help="add --suite X to the default meson command (repeatable)")
+    lo.add_argument("--setup-cmd", default=DEFAULT_LOCAL_SETUP,
+                    help="run once in each build dir before trials; '' to skip (default: %(default)s)")
+    lo.add_argument("--clean", default="rm -rf testrun", help="run before every trial")
+    lo.add_argument("--testlog", default="meson-logs/testlog.json",
+                    help="per-test results, relative to the build dir")
+    lo.add_argument("--warmup", type=int, default=1, help="discarded rounds at each (re)start")
+    lo.add_argument("--max-load", type=float, default=None,
+                    help="wait before each trial until the 1-min load average is below this")
 
     a = sub.add_parser("report", help="print the analysis for an experiment")
     a.add_argument("name")
@@ -494,22 +646,34 @@ def main(argv=None, gh=None):
         cfg = st.data["cfg"]
         log(f"resuming '{args.name}' ({cfg['mode']} mode)")
     else:
-        if not args.aa and not args.target:
-            raise SystemExit("--target is required unless --aa")
-        if args.mode == "workflow" and not args.fork:
-            raise SystemExit("--fork is required in workflow mode")
-        if args.mode == "vm" and not args.harness_repo:
-            raise SystemExit("--harness-repo is required in vm mode")
-        cfg = {k: v for k, v in vars(args).items() if k not in ("cmd", "name", "state_dir")}
-        cfg["tag"] = f"{args.name}-{secrets.token_hex(2)}"
-        cfg["mode_ab"] = "aa" if args.aa else "ab"
-        resolve(cfg, Git(st.dir / "git"))
+        args.mode = args.mode or ("local" if args.base_dir else "workflow")
+        if args.precision is None:
+            args.precision = 0.01 if args.mode == "local" else 0.03
+        if args.max_pairs is None:
+            args.max_pairs = 100 if args.mode == "local" else 40
+        if args.mode == "local":
+            cfg = setup_local(args)
+        else:
+            if not args.aa and not args.target:
+                raise SystemExit("--target is required unless --aa")
+            if args.mode == "workflow" and not args.fork:
+                raise SystemExit("--fork is required in workflow mode")
+            if args.mode == "vm" and not args.harness_repo:
+                raise SystemExit("--harness-repo is required in vm mode")
+            cfg = {k: v for k, v in vars(args).items() if k not in ("cmd", "name", "state_dir")}
+            cfg["tag"] = f"{args.name}-{secrets.token_hex(2)}"
+            cfg["mode_ab"] = "aa" if args.aa else "ab"
+            resolve(cfg, Git(st.dir / "git"))
         st.data["cfg"] = cfg
         st.save()
 
-    gh = gh or GitHub()
-    git = Git(st.dir / "git")
-    mode = WorkflowMode if cfg["mode"] == "workflow" else VMMode
+    if cfg["mode"] == "local":
+        gh = git = None
+        mode = LocalMode
+    else:
+        gh = gh or GitHub()
+        git = Git(st.dir / "git")
+        mode = WorkflowMode if cfg["mode"] == "workflow" else VMMode
     try:
         mode(cfg, st, gh, git).loop()
     except KeyboardInterrupt:

@@ -1,0 +1,180 @@
+name: pg-ci-perf
+run-name: "perf ${{ inputs.mode }} [${{ inputs.profile }}] ${{ inputs.target }} vs ${{ inputs.base }} ${{ inputs.nonce }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Base, as owner/repo@ref (branch, tag or sha)"
+        default: "postgres/postgres@master"
+        required: true
+      target:
+        description: "Target, as owner/repo@ref (ignored in aa mode)"
+        required: false
+        default: ""
+      use_merge_base:
+        description: "Compare against merge-base(base, target) instead of the base tip"
+        type: boolean
+        default: true
+      profile:
+        description: "Profile name in profiles/ (runner + build/test commands)"
+        default: "macos"
+      mode:
+        description: "ab = base vs target; aa = base vs itself (calibration)"
+        type: choice
+        options: [ab, aa]
+        default: ab
+      vms:
+        description: "VMs (matrix jobs) per wave"
+        default: "4"
+      rounds:
+        description: "Max interleaved rounds per VM (each round runs both variants)"
+        default: "6"
+      precision:
+        description: "Stop when the 95% CI half-width of the log time ratio is <= this (0.02 ~ ±2%)"
+        default: "0.02"
+      nonce:
+        description: "Set by pg-ci-perf.py to find this run again"
+        default: ""
+
+# One run = one wave on fresh VMs.  Waves are chained and the stopping
+# decision is made by pg-ci-perf.py on your machine.
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      base_repo: ${{ steps.r.outputs.base_repo }}
+      base_sha: ${{ steps.r.outputs.base_sha }}
+      target_repo: ${{ steps.r.outputs.target_repo }}
+      target_sha: ${{ steps.r.outputs.target_sha }}
+      runner: ${{ steps.r.outputs.runner }}
+      vm_list: ${{ steps.r.outputs.vm_list }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: r
+        env:
+          BASE: ${{ inputs.base }}
+          TARGET: ${{ inputs.target }}
+          MODE: ${{ inputs.mode }}
+          USE_MB: ${{ inputs.use_merge_base }}
+          PROFILE: ${{ inputs.profile }}
+          VMS: ${{ inputs.vms }}
+        run: |
+          set -euo pipefail
+          test -f "profiles/$PROFILE.json" || { echo "::error::no profile $PROFILE"; exit 1; }
+          [[ "$VMS" =~ ^[0-9]+$ ]] || { echo "::error::vms must be an integer"; exit 1; }
+          split() { echo "${1%@*}" "${1##*@}"; }
+          read -r base_repo base_ref < <(split "$BASE")
+          git init -q scratch && cd scratch
+          # treeless fetch: full commit graph (for merge-base) without file contents
+          git fetch -q --filter=tree:0 "https://github.com/$base_repo" "$base_ref"
+          base_sha=$(git rev-parse FETCH_HEAD)
+          if [ "$MODE" = aa ]; then
+            target_repo=$base_repo; target_sha=$base_sha
+          else
+            [ -n "$TARGET" ] || { echo "::error::target required in ab mode"; exit 1; }
+            read -r target_repo target_ref < <(split "$TARGET")
+            git fetch -q --filter=tree:0 "https://github.com/$target_repo" "$target_ref"
+            target_sha=$(git rev-parse FETCH_HEAD)
+            if [ "$USE_MB" = true ]; then
+              base_sha=$(git merge-base "$base_sha" "$target_sha")
+            fi
+          fi
+          cd ..
+          {
+            echo "base_repo=$base_repo"; echo "base_sha=$base_sha"
+            echo "target_repo=$target_repo"; echo "target_sha=$target_sha"
+            echo "runner=$(jq -r .runner "profiles/$PROFILE.json")"
+            echo "vm_list=$(jq -cn --argjson n "$VMS" '[range(1; $n+1)]')"
+          } >> "$GITHUB_OUTPUT"
+          echo "### \`$target_repo@${target_sha:0:12}\` vs \`$base_repo@${base_sha:0:12}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  trials:
+    needs: resolve
+    runs-on: ${{ needs.resolve.outputs.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        vm: ${{ fromJSON(needs.resolve.outputs.vm_list) }}
+    env:
+      PROFILE: harness/profiles/${{ inputs.profile }}.json
+      UNIT: r${{ github.run_id }}-vm${{ matrix.vm }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: harness }
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ needs.resolve.outputs.base_repo }}
+          ref: ${{ needs.resolve.outputs.base_sha }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ needs.resolve.outputs.target_repo }}
+          ref: ${{ needs.resolve.outputs.target_sha }}
+          path: target
+          persist-credentials: false
+      - name: ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: pg-ci-perf-ccache-${{ inputs.profile }}-${{ needs.resolve.outputs.base_sha }}-${{ github.run_id }}-${{ matrix.vm }}
+          restore-keys: |
+            pg-ci-perf-ccache-${{ inputs.profile }}-${{ needs.resolve.outputs.base_sha }}-
+            pg-ci-perf-ccache-${{ inputs.profile }}-
+      - name: MacPorts cache
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: macports-cache
+          key: pg-ci-perf-macports-${{ inputs.profile }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: pg-ci-perf-macports-${{ inputs.profile }}-${{ runner.arch }}-
+      - name: Setup
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q psutil
+          "$RUNNER_TEMP/venv/bin/python" harness/scripts/run_trials.py setup --profile "$PROFILE"
+      - name: Build base and target
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" harness/scripts/run_trials.py build --profile "$PROFILE"
+      - name: Interleaved trials
+        env:
+          ROUNDS: ${{ inputs.rounds }}
+          BASE_SHA: ${{ needs.resolve.outputs.base_sha }}
+          TARGET_SHA: ${{ needs.resolve.outputs.target_sha }}
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" harness/scripts/run_trials.py run \
+            --profile "$PROFILE" --rounds "$ROUNDS" --warmup 1 \
+            --budget-minutes 240 --unit "$UNIT" \
+            --base-sha "$BASE_SHA" --target-sha "$TARGET_SHA" \
+            --out "results/$UNIT.jsonl"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trials-${{ env.UNIT }}
+          path: results/
+          if-no-files-found: ignore
+
+  analyze:
+    # Per-wave summary only; pg-ci-perf.py pools all waves and decides.
+    needs: [resolve, trials]
+    if: always() && needs.resolve.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: trials-*
+          path: results
+      - name: Analyze this wave
+        env:
+          PRECISION: ${{ inputs.precision }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q numpy scipy
+          "$RUNNER_TEMP/venv/bin/python" scripts/analyze.py results --precision "$PRECISION" \
+            --markdown "$GITHUB_STEP_SUMMARY"

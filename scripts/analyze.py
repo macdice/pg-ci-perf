@@ -75,15 +75,16 @@ def pair_rounds(trials, same_image_only=False):
 def hier_bootstrap(groups, B, rng, conf):
     """groups: list of 1-D arrays (one per VM). Returns (est, lo, hi).
 
-    With one observation per group (workflow mode: every pair on its own VMs)
-    this is just a paired comparison, and a Student-t interval is used: the
+    With one observation per group (workflow mode: every pair on its own VMs),
+    or a single group (local mode: one machine), there is no hierarchy to
+    resample; it is a plain paired comparison and a Student-t interval is used: the
     percentile bootstrap is badly anti-conservative at small n (simulated A/A
     false-positive rate ~16% at n=6, ~10% at n=10, vs ~5% for t)."""
     groups = [np.asarray(g, float) for g in groups if len(g)]
     allv = np.concatenate(groups)
     est = allv.mean()
     G = len(groups)
-    if all(len(g) == 1 for g in groups) and len(allv) >= 2:
+    if (G == 1 or all(len(g) == 1 for g in groups)) and len(allv) >= 2:
         try:
             from scipy.stats import t as student_t
             q = student_t.ppf(0.5 + conf / 2, len(allv) - 1)
@@ -145,6 +146,8 @@ def verdict(lo, hi, rope):
 
 def analyze(a):
     rng = np.random.default_rng(a.seed)
+    if a.rope is None:
+        a.rope = 2 * a.precision
     trials, meta = load(a.paths)
     units, dropped = pair_rounds(trials, a.same_image_only)
     if not units:
@@ -265,11 +268,14 @@ def render(res, a):
     L = []
     prim = res["metrics"][res["primary"]]
     icon = {"faster": "🟢", "slower": "🔴", "no meaningful change": "⚪", "inconclusive": "🟡"}
-    L.append(f"## {icon.get(prim['verdict'], '')} Target is **{prim['verdict']}** "
-             f"({res['primary']} time)\n")
+    head = {"faster": "Target is **faster**", "slower": "Target is **slower**",
+            "no meaningful change": "**No meaningful change**",
+            "inconclusive": "**Inconclusive**"}[prim["verdict"]]
+    L.append(f"## {icon.get(prim['verdict'], '')} {head} ({res['primary']} time)\n")
     L.append(f"Time ratio target/base: **{prim['pct']:+.2f}%**, "
              f"{a.conf:.0%} CI [{prim['pct_lo']:+.2f}%, {prim['pct_hi']:+.2f}%] "
-             f"— {res['pairs']} paired rounds on {res['units']} VMs"
+             f"— {res['pairs']} paired rounds on "
+             + (f"{res['units']} VMs" if res['units'] > 1 else "1 machine")
              + (f", {res['dropped_rounds']} incomplete/failed rounds dropped" if res['dropped_rounds'] else "")
              + ".\n")
     L.append(f"Converged: **{'yes' if res['converged'] else 'no'}** "
@@ -277,8 +283,10 @@ def render(res, a):
              f"ROPE ±{a.rope*100:.1f}%). "
              + ("" if res["converged"] else
                 f"Projected total pairs needed: ~{res['suggested_total_pairs']}.") + "\n")
-    if res["units"] < 3:
+    if 1 < res["units"] < 3:
         L.append("> ⚠️ Fewer than 3 VMs: the CI cannot account for between-host variation.\n")
+    elif res["units"] == 1:
+        L.append("> One machine: the result holds for this machine; other hosts may differ.\n")
 
     L.append("| metric | change | CI | signed-rank p | verdict |\n|---|---|---|---|---|")
     for m, v in res["metrics"].items():
@@ -329,7 +337,9 @@ def build_parser():
     p.add_argument("paths", nargs="+", help="jsonl files or directories (searched recursively)")
     p.add_argument("--metric", default="wall", choices=["wall", "cpu"])
     p.add_argument("--precision", type=float, default=0.02, help="target CI half-width, log scale (~fraction)")
-    p.add_argument("--rope", type=float, default=0.02, help="practical-equivalence band, log scale")
+    p.add_argument("--rope", type=float, default=None,
+                   help="practical-equivalence band, log scale (default: 2 x precision, so a "
+                        "converged comparison of a zero effect normally reads 'no meaningful change')")
     p.add_argument("--conf", type=float, default=0.95)
     p.add_argument("--boot", type=int, default=5000)
     p.add_argument("--test-boot", type=int, default=1000)
