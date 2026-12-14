@@ -1,0 +1,16 @@
+{
+  "description": "Linux meson build on a GitHub-hosted Ubuntu runner.",
+  "runner": "ubuntu-26.04",
+  "env": {
+    "CCACHE_BASEDIR": "$GITHUB_WORKSPACE",
+    "CCACHE_DIR": "$GITHUB_WORKSPACE/.ccache",
+    "CCACHE_MAXSIZE": "1G",
+    "TEST_JOBS": "8",
+    "PG_TEST_EXTRA": ""
+  },
+  "setup": "sudo apt-get update -qq && sudo apt-get install -y -qq meson ninja-build ccache bison flex libipc-run-perl libreadline-dev zlib1g-dev pkg-config",
+  "build": "meson setup build --buildtype=debug -Dcassert=true -Dinjection_points=true -Dtap_tests=enabled && ninja -C build && meson test -C build --no-rebuild -q --suite setup",
+  "clean": "rm -rf build/testrun",
+  "test": "meson test -C build --no-rebuild -q --print-errorlogs --num-processes $TEST_JOBS --no-suite setup",
+  "testlog": "build/meson-logs/testlog.json"
+}

@@ -1,0 +1,30 @@
+{
+  "description": "Snapshot (Dec 2026) of the 'macOS - Meson' job in PostgreSQL's .github/workflows/pg-ci.yml. vm mode cannot see later changes to pg-ci.yml; use pg-ci-perf.py --mode workflow for those.",
+  "runner": "macos-26",
+  "env": {
+    "PATH": "/opt/local/sbin:/opt/local/bin:$PATH",
+    "MACPORTS_CACHE": "$GITHUB_WORKSPACE/macports-cache",
+    "MACOS_PACKAGE_LIST": "ccache icu kerberos5 lz4 meson openldap openssl p5.34-io-tty p5.34-ipc-run python312 tcl zstd",
+    "MESON_COMMON_PG_CONFIG_ARGS": "-Dcassert=true -Dinjection_points=true",
+    "MESON_COMMON_FEATURES": "-Dauto_features=disabled -Ddocs=enabled -Dicu=enabled -Dldap=enabled -Dlibxml=enabled -Dlibxslt=enabled -Dlz4=enabled -Dplperl=enabled -Dplpython=enabled -Dpltcl=enabled -Dreadline=enabled -Dssl=openssl -Dtap_tests=enabled -Dzlib=enabled -Dzstd=enabled",
+    "MESON_FEATURES": "-Dbonjour=enabled -Ddtrace=enabled -Dgssapi=enabled -Dlibcurl=enabled -Dnls=enabled -Duuid=e2fs",
+    "CC": "ccache cc",
+    "CXX": "ccache c++",
+    "CFLAGS": "-O2 -ggdb",
+    "CXXFLAGS": "-O2 -ggdb",
+    "CCACHE_BASEDIR": "$GITHUB_WORKSPACE",
+    "CCACHE_DIR": "$GITHUB_WORKSPACE/.ccache",
+    "CCACHE_MAXSIZE": "1G",
+    "PGCTLTIMEOUT": "120",
+    "TEMP_CONFIG": "{tree}/src/tools/ci/pg_ci_base.conf",
+    "PG_TEST_EXTRA": "kerberos ldap ssl libpq_encryption load_balance oauth",
+    "PG_TEST_PG_UPGRADE_MODE": "--clone",
+    "PG_TEST_PG_COMBINEBACKUP_MODE": "--clone",
+    "MTEST_ARGS": "--print-errorlogs --no-rebuild -C build"
+  },
+  "setup": "mkdir -p $HOME/cores && sudo sysctl kern.corefile=\"$HOME/cores/core.%P\" && sh base/src/tools/ci/ci_macports_packages.sh $MACOS_PACKAGE_LIST && sudo /opt/local/bin/port select python3 python312",
+  "build": "meson setup $MESON_COMMON_PG_CONFIG_ARGS --buildtype=debug -Dextra_include_dirs=/opt/local/include -Dextra_lib_dirs=/opt/local/lib -Ddarwin_sysroot=none $MESON_COMMON_FEATURES $MESON_FEATURES build && ninja -C build all testprep && meson test $MTEST_ARGS --suite setup --logbase setup",
+  "clean": "rm -rf build/testrun",
+  "test": "ulimit -c unlimited; ulimit -n 1024; meson test $MTEST_ARGS --no-suite setup",
+  "testlog": "build/meson-logs/testlog.json"
+}
